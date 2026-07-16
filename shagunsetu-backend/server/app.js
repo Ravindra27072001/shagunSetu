@@ -7,6 +7,7 @@ import eventRoutes from './routes/events.js';
 import transactionRoutes from './routes/transactions.js';
 import paymentRoutes from './routes/payments.js';
 import User from './models/User.js';
+import { connectDB } from './db.js';
 
 const app = express();
 
@@ -18,8 +19,22 @@ app.use(
 );
 app.use(express.json());
 
+// No DB needed — safe for health checks and CORS preflight warm-ups.
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'shagunsetu-backend' });
+});
+
+// Lazily connect (and seed once) before the data routes. On failure we call
+// next(err) so the error handler returns JSON *with* CORS headers, instead of
+// crashing the serverless function (which would surface as a CORS error).
+app.use(async (_req, _res, next) => {
+  try {
+    await connectDB();
+    await ensureAdminSeeded();
+    next();
+  } catch (e) {
+    next(e);
+  }
 });
 
 app.use('/api/auth', authRoutes);
@@ -54,6 +69,19 @@ export async function seedAdmin() {
   const passwordHash = await bcrypt.hash(String(password), 10);
   await User.create({ email: normalized, passwordHash, role: 'admin' });
   console.log('Seeded admin user:', normalized);
+}
+
+// Run the seed at most once per warm instance; a failure is logged but does not
+// block API traffic (and will be retried on the next cold start).
+let seedPromise;
+function ensureAdminSeeded() {
+  if (!seedPromise) {
+    seedPromise = seedAdmin().catch((e) => {
+      seedPromise = null;
+      console.error('Admin seed failed:', e.message);
+    });
+  }
+  return seedPromise;
 }
 
 export default app;
